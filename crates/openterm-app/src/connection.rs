@@ -2782,4 +2782,152 @@ mod tests {
             );
         }
     }
+    mod mouse_select_delete_tests {
+        use super::*;
+        use iced::futures::StreamExt;
+
+        async fn wait_for(
+            stream: &mut (impl StreamExt<Item = Event> + Unpin),
+            seen: &mut String,
+            needle: &str,
+            secs: u64,
+        ) {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
+            loop {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for {needle:?}, got: {seen:?}"
+                );
+                match tokio::time::timeout(std::time::Duration::from_secs(2), stream.next()).await {
+                    Ok(Some(Event::Output { bytes, .. })) => {
+                        seen.push_str(&String::from_utf8_lossy(&bytes));
+                        if seen.contains(needle) {
+                            return;
+                        }
+                    }
+                    Ok(Some(_)) => continue,
+                    Ok(None) => panic!("stream ended waiting for {needle:?}"),
+                    Err(_) => continue,
+                }
+            }
+        }
+
+        /// E2E validation of the "drag-select then d" path in vim, at the protocol
+        /// level: runs vim with `set mouse=a` on the real server, sends the exact
+        /// SGR mouse sequences our canvas emits (press / button-motion / release),
+        /// then `d`, and verifies the file on disk actually lost the selected
+        /// lines. This is the "select a big block and delete it" flow.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn vim_mouse_drag_select_then_d_deletes_the_block() {
+            if live_test_key().is_none() {
+                return;
+            }
+            const SID: u64 = 55;
+            const FILE: &str = "/tmp/openterm-mouse-vim.txt";
+
+            let mut stream = Box::pin(worker(SID));
+            let sender = match stream.next().await {
+                Some(Event::Ready { sender, .. }) => sender,
+                _ => panic!("expected Ready"),
+            };
+            sender
+                .send(Command::Connect(ConnectParams {
+                    route: test_route(),
+                    cols: 100,
+                    rows: 30,
+                    term: "xterm-256color".to_string(),
+                    persistence: false,
+                }))
+                .await
+                .unwrap();
+            loop {
+                match stream.next().await {
+                    Some(Event::Connected { .. }) => break,
+                    Some(Event::Failed { error, .. }) => panic!("connect failed: {error}"),
+                    Some(_) => continue,
+                    None => panic!("stream ended"),
+                }
+            }
+
+            let mut seen = String::new();
+
+            // Seed a 10-line file.        // Seed a 10-line file.
+            sender
+            .send(Command::Write(
+                format!("printf 'l1\\nl2\\nl3\\nl4\\nl5\\nl6\\nl7\\nl8\\nl9\\nl10\\n' > {FILE}; echo SEEDED_$((55))\r\n")
+                    .into_bytes(),
+            ))
+            .await
+            .unwrap();
+            wait_for(&mut stream, &mut seen, "SEEDED_55", 15).await;
+
+            // Open it in vim with mouse=a.
+            sender
+                .send(Command::Write(
+                    format!("vim -u NONE -c 'set mouse=a' {FILE}\r\n").into_bytes(),
+                ))
+                .await
+                .unwrap();
+            // Deterministic readiness: vim arms SGR mouse reporting (1006) and
+            // button-motion tracking (1002) BEFORE it can process any mouse
+            // sequence — wait for the protocol markers, not a fixed sleep.
+            wait_for(&mut stream, &mut seen, "?1002h", 15).await;
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+            // SGR mouse drag over rows 3..=4 (1-based), exactly what the canvas
+            // emits: press, button-motion (32 = motion with button 0), release.
+            for seq in [
+                "\x1b[<0;1;3M",  // press at (col 1, row 3)
+                "\x1b[<32;1;4M", // drag to row 4
+                "\x1b[<0;1;4m",  // release at row 4
+            ] {
+                sender
+                    .send(Command::Write(seq.as_bytes().to_vec()))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+
+            // Delete the visual selection and write it back; vim echoes
+            // '"file" N lines, M bytes written' on success.
+            seen.clear();
+            sender.send(Command::Write(b"d".to_vec())).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            sender
+                .send(Command::Write(b":wq\r".to_vec()))
+                .await
+                .unwrap();
+            wait_for(&mut stream, &mut seen, "written", 15).await;
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+
+            // Verify the file on disk out-of-band (no interactive-shell
+            // timing races), then clean up the same way.
+            {
+                let probe = RusshBackend
+                    .connect_with_route(test_route())
+                    .await
+                    .expect("probe connect");
+                let out = probe
+                    .exec_capture(&format!("cat {FILE}; rm -f {FILE}"))
+                    .await
+                    .expect("probe cat");
+                let _ = probe.disconnect().await;
+                let body = String::from_utf8_lossy(&out.stdout);
+                let lines: Vec<&str> = body.lines().map(str::trim).collect();
+                for expected in ["l1", "l2", "l5", "l6", "l7", "l8", "l9", "l10"] {
+                    assert!(
+                        lines.contains(&expected),
+                        "expected {expected} to survive: {body:?}"
+                    );
+                }
+                for gone in ["l3", "l4"] {
+                    assert!(
+                        !lines.contains(&gone),
+                        "{gone} should have been deleted: {body:?}"
+                    );
+                }
+            }
+            let _ = sender.send(Command::Disconnect).await;
+        }
+    }
 }
