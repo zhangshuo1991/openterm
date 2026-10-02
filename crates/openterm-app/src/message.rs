@@ -67,6 +67,8 @@ pub enum Message {
     ToggleJump,
     /// Toggle per-tab tmux session persistence in the connect card.
     TogglePersistence,
+    /// Dismiss the one-shot "vim mouse off" footer hint for this host.
+    DismissVimMouseHint,
     JumpHostChanged(String),
     Connect,
     Disconnect,

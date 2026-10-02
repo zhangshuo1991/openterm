@@ -146,6 +146,10 @@ pub struct App {
     /// Last SFTP row click (side, index, time) for double-click detection:
     /// a single click selects a row, a double click on a folder enters it.
     last_sftp_click: Option<(session::SftpSide, usize, std::time::Instant)>,
+    /// One-shot vim mouse hint: host label whose vimrc lacks mouse support.
+    /// Set once per host per app run; dismissed hosts never re-show.
+    pub vim_mouse_hint: Option<String>,
+    pub vim_mouse_hint_done: std::collections::HashSet<String>,
     /// Whether the always-on resource rail is collapsed (hidden) to reclaim
     /// width. Shown by default whenever the active session is connected.
     rail_collapsed: bool,
@@ -352,6 +356,8 @@ impl App {
             sftp_sort_asc_local: true,
             sftp_menu: None,
             last_sftp_click: None,
+            vim_mouse_hint: None,
+            vim_mouse_hint_done: std::collections::HashSet::new(),
             rail_collapsed: false,
             rail_width: ui::RAIL_WIDTH,
             rail_dragging: false,

@@ -189,6 +189,12 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::TogglePersistence => {
             with_config(app, |c| c.session_persistence = !c.session_persistence)
         }
+        Message::DismissVimMouseHint => {
+            if let Some(host) = app.vim_mouse_hint.take() {
+                app.vim_mouse_hint_done.insert(host);
+            }
+            Task::none()
+        }
         Message::JumpHostChanged(v) => with_config(app, |c| c.jump_host = v),
 
         Message::Connect => connect_active(app),
@@ -3111,6 +3117,16 @@ fn handle_conn_event(app: &mut App, event: ConnEvent) -> Task<Message> {
             // Same as Closed: the subtab band/rail go away, so re-grid.
             regrid_after = true;
             toast = Some((crate::ui::toasts::ToastKind::Error, message));
+        }
+        ConnEvent::VimMouseHint { .. } => {
+            // One hint per host per app run; the footer chip carries the fix.
+            let host = session.config.host.trim().to_string();
+            if !host.is_empty()
+                && app.vim_mouse_hint.is_none()
+                && !app.vim_mouse_hint_done.contains(&host)
+            {
+                app.vim_mouse_hint = Some(host);
+            }
         }
         ConnEvent::SuggestionData {
             tag, candidates, ..

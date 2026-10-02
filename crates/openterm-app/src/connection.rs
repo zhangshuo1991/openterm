@@ -288,6 +288,11 @@ pub enum Event {
         /// wrong password forever just locks the account.
         fatal: bool,
     },
+    /// The connected host runs vim but the user's vimrc never enables mouse
+    /// reporting — shown once so drag-select (visual mode + d) works.
+    VimMouseHint {
+        session_id: u64,
+    },
     /// Result of a smart-suggestion query (stdout parsed into candidates).
     SuggestionData {
         session_id: u64,
@@ -319,6 +324,7 @@ impl Event {
             | Event::Exit { session_id, .. }
             | Event::Closed { session_id, .. }
             | Event::Failed { session_id, .. }
+            | Event::VimMouseHint { session_id }
             | Event::SuggestionData { session_id, .. } => *session_id,
         }
     }
@@ -436,6 +442,17 @@ async fn run_connection(
 
     // Terminal 使用主连接
     let shell_session = session_conn.terminal_session();
+
+    // Fire-and-forget connect-time probes. The vim mouse probe fires only
+    // when the host has vim, the user HAS a vimrc, and that vimrc never
+    // mentions `mouse` — exactly the case where vim's defaults.vim (which
+    // sets mouse=a) is skipped, so drag-select silently does nothing.
+    let mut bg_probes: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    bg_probes.push(spawn_vim_mouse_probe(
+        session_id,
+        shell_session.clone(),
+        out.clone(),
+    ));
 
     // Session persistence: attach to a per-tab tmux session instead of a bare
     // login shell. `new -A` creates-or-attaches, so a reconnect lands back in
@@ -715,6 +732,9 @@ async fn run_connection(
     // connection per tab instead of an SSH disconnect.
     shell_task.abort();
     for h in bg_tasks {
+        h.abort();
+    }
+    for h in bg_probes {
         h.abort();
     }
     session_conn.shutdown().await;
@@ -1225,6 +1245,28 @@ fn spawn_sftp_simple(
 /// Sample remote resource usage in one round-trip and ship the raw stdout to
 /// the UI, which parses it (see `metrics.rs`). Errors are swallowed: a failed
 /// sample just means the monitor keeps its last values until the next tick.
+/// One-shot connect probe: is vim present with a user vimrc that never
+/// enables mouse reporting? Emits [`Event::VimMouseHint`] only in that case —
+/// when no user vimrc exists vim loads defaults.vim, which already sets
+/// mouse=a, so there is nothing to suggest.
+fn spawn_vim_mouse_probe(
+    session_id: u64,
+    session: Arc<RusshSession>,
+    mut out: OutSink,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let cmd = "command -v vim >/dev/null 2>&1 && { [ -f \"$HOME/.vimrc\" ] || [ -f \"$HOME/.vim/vimrc\" ]; } && ! grep -qiE 'set[^#]*mouse' \"$HOME/.vimrc\" \"$HOME/.vim/vimrc\" 2>/dev/null && echo OPENTERM_VIM_NO_MOUSE";
+        match session.exec_capture(cmd).await {
+            Ok(output)
+                if String::from_utf8_lossy(&output.stdout).contains("OPENTERM_VIM_NO_MOUSE") =>
+            {
+                let _ = out.try_send(Event::VimMouseHint { session_id });
+            }
+            _ => {}
+        }
+    })
+}
+
 fn spawn_metrics(
     session_id: u64,
     session: Arc<RusshSession>,
@@ -2928,6 +2970,128 @@ mod tests {
                 }
             }
             let _ = sender.send(Command::Disconnect).await;
+        }
+    }
+    mod vim_mouse_hint_tests {
+        use super::*;
+        use iced::futures::StreamExt;
+
+        /// The connect-time vim mouse probe: with a user vimrc that never enables
+        /// mouse, the worker emits VimMouseHint; with no vimrc (vim's defaults
+        /// set mouse=a on their own) it stays silent. The test seeds/removes the
+        /// vimrc out-of-band on the real server (it had none).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn vim_mouse_hint_fires_only_when_vimrc_lacks_mouse() {
+            if live_test_key().is_none() {
+                return;
+            }
+            const SID: u64 = 66;
+
+            // Seed a mouse-less vimrc out-of-band.
+            {
+                let s = RusshBackend.connect_with_route(test_route()).await.unwrap();
+                let out = s
+                    .exec_capture("echo 'syntax on' > $HOME/.vimrc && echo SEEDED")
+                    .await
+                    .unwrap();
+                assert!(String::from_utf8_lossy(&out.stdout).contains("SEEDED"));
+                let _ = s.disconnect().await;
+            }
+
+            let mut stream = Box::pin(worker(SID));
+            let sender = match stream.next().await {
+                Some(Event::Ready { sender, .. }) => sender,
+                _ => panic!("expected Ready"),
+            };
+            sender
+                .send(Command::Connect(ConnectParams {
+                    route: test_route(),
+                    cols: 80,
+                    rows: 24,
+                    term: "xterm-256color".to_string(),
+                    persistence: false,
+                }))
+                .await
+                .unwrap();
+            loop {
+                match stream.next().await {
+                    Some(Event::Connected { .. }) => break,
+                    Some(Event::Failed { error, .. }) => panic!("connect failed: {error}"),
+                    Some(_) => continue,
+                    None => panic!("stream ended"),
+                }
+            }
+
+            // The hint must arrive shortly after connect.
+            let mut got_hint = false;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            while tokio::time::Instant::now() < deadline {
+                match tokio::time::timeout(std::time::Duration::from_secs(2), stream.next()).await {
+                    Ok(Some(Event::VimMouseHint { .. })) => {
+                        got_hint = true;
+                        break;
+                    }
+                    Ok(Some(_)) => continue,
+                    Ok(None) => panic!("stream ended"),
+                    Err(_) => continue,
+                }
+            }
+            assert!(got_hint, "expected VimMouseHint with a mouse-less vimrc");
+            let _ = sender.send(Command::Disconnect).await;
+
+            // Remove the vimrc: defaults.vim applies, no hint expected.
+            {
+                let s = RusshBackend.connect_with_route(test_route()).await.unwrap();
+                let _ = s.exec_capture("rm -f $HOME/.vimrc").await;
+                let _ = s.disconnect().await;
+            }
+
+            let mut stream = Box::pin(worker(SID + 1));
+            let sender = match stream.next().await {
+                Some(Event::Ready { sender, .. }) => sender,
+                _ => panic!("expected Ready (2)"),
+            };
+            sender
+                .send(Command::Connect(ConnectParams {
+                    route: test_route(),
+                    cols: 80,
+                    rows: 24,
+                    term: "xterm-256color".to_string(),
+                    persistence: false,
+                }))
+                .await
+                .unwrap();
+            let mut connected = false;
+            let mut unexpected_hint = false;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            while tokio::time::Instant::now() < deadline {
+                match tokio::time::timeout(std::time::Duration::from_secs(2), stream.next()).await {
+                    Ok(Some(Event::Connected { .. })) => connected = true,
+                    Ok(Some(Event::VimMouseHint { .. })) => unexpected_hint = true,
+                    Ok(Some(Event::Closed { .. })) => break,
+                    Ok(Some(_)) => continue,
+                    Ok(None) | Err(_) => break,
+                }
+                if connected && unexpected_hint {
+                    break;
+                }
+            }
+            // Give the probe a moment past Connected before judging.
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            while let Ok(Some(ev)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await
+            {
+                if matches!(ev, Event::VimMouseHint { .. }) {
+                    unexpected_hint = true;
+                }
+            }
+            assert!(connected, "second connect must succeed");
+            assert!(
+                !unexpected_hint,
+                "no VimMouseHint expected without a user vimrc"
+            );
+            let _ = sender.send(Command::Disconnect).await;
+            eprintln!("OK: vim mouse hint fired only for a mouse-less vimrc");
         }
     }
 }

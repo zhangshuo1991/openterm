@@ -94,6 +94,18 @@ pub fn view(app: &App) -> Element<'_, Message> {
         }
     }
 
+    // One-shot vim mouse hint: only while the hinted host is the active one.
+    let show_hint = app
+        .vim_mouse_hint
+        .as_deref()
+        .is_some_and(|hint_host| {
+            app.active_session()
+                .is_some_and(|s| s.config.host.trim() == hint_host)
+        });
+    if show_hint {
+        left = left.push(vim_mouse_chip());
+    }
+
     if !status.is_empty() {
         left = left.push(text(status).size(12).color(theme::text_muted()));
     }
@@ -139,6 +151,40 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .into()
 }
 
+/// Dismissible one-shot hint: the active host's vimrc never enables mouse
+/// reporting, so drag-select can't reach vim. Clicking ✕ hides it for this
+/// host for the rest of the app run.
+fn vim_mouse_chip<'a>() -> Element<'a, Message> {
+    let body = row![
+        text("vim mouse off")
+            .size(11)
+            .color(theme::text_muted()),
+        text("add `set mouse=a` to ~/.vimrc to drag-select")
+            .size(11)
+            .color(theme::text_dim()),
+        button(text("✕").size(10).color(theme::text_muted()))
+            .padding([1, 5])
+            .on_press(Message::DismissVimMouseHint)
+            .style(|_, _| button::Style {
+                background: Some(Color::TRANSPARENT.into()),
+                ..Default::default()
+            }),
+    ]
+    .spacing(7)
+    .align_y(iced::Alignment::Center);
+    container(body)
+        .padding([3, 8])
+        .style(|_| container::Style {
+            background: Some(theme::surface_2().into()),
+            border: Border {
+                color: theme::border_subtle(),
+                width: 1.0,
+                radius: 7.0.into(),
+            },
+            ..Default::default()
+        })
+        .into()
+}
 fn footer_button<'a>(label: &str, on_press: Message) -> Element<'a, Message> {
     button(text(label.to_string()).size(11).color(theme::text_muted()))
         .padding([3, 9])
