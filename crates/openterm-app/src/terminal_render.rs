@@ -312,6 +312,25 @@ fn encode_mouse_report(
     }
 }
 
+/// The selection to paint this frame. The canvas drag state is authoritative
+/// ONLY while a drag is actually in progress — once the button is released it
+/// is reset, and the committed session selection (set via SelectionChanged)
+/// is the sole source of truth. The old logic kept painting the last drag's
+/// start/end after release, so the highlight box stayed on screen forever
+/// (and leaked across tab switches, since the canvas state is shared).
+fn effective_selection(
+    dragging: bool,
+    start: Option<(usize, usize)>,
+    end: Option<(usize, usize)>,
+    committed: Option<(usize, usize, usize, usize)>,
+) -> Option<((usize, usize), (usize, usize))> {
+    if dragging {
+        // Live drag: even a single held cell shows a 1-cell tint.
+        return start.zip(end);
+    }
+    committed.map(|(c1, r1, c2, r2)| ((c1, r1), (c2, r2)))
+}
+
 /// Return true if (col, row) falls within the selection [start..end] (order-independent).
 fn in_selection(col: usize, row: usize, start: (usize, usize), end: (usize, usize)) -> bool {
     // Normalize to top-left / bottom-right.
@@ -736,8 +755,8 @@ impl canvas::Program<Message> for TerminalCanvas<'_> {
                             .get(cell.1)
                             .map(|r| r.len().saturating_sub(1))
                             .unwrap_or(0);
-                        state.start = Some((0, cell.1));
-                        state.end = Some((last_col, cell.1));
+                        state.start = None;
+                        state.end = None;
                         return Some(
                             Action::publish(Message::SelectionChanged(Some((
                                 0, cell.1, last_col, cell.1,
@@ -752,8 +771,8 @@ impl canvas::Program<Message> for TerminalCanvas<'_> {
                         // collapse it back to an empty selection.
                         state.dragging = false;
                         if let Some((sc, ec)) = word_bounds_at(&self.snapshot, cell.0, cell.1) {
-                            state.start = Some((sc, cell.1));
-                            state.end = Some((ec, cell.1));
+                            state.start = None;
+                            state.end = None;
                             return Some(
                                 Action::publish(Message::SelectionChanged(Some((
                                     sc, cell.1, ec, cell.1,
@@ -781,7 +800,13 @@ impl canvas::Program<Message> for TerminalCanvas<'_> {
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 if state.dragging {
                     state.dragging = false;
-                    if let (Some(s), Some(e)) = (state.start, state.end) {
+                    let committed = (state.start, state.end);
+                    // Drag state dies with the drag: rendering falls back to
+                    // the committed selection until it is (possibly) cleared
+                    // by a later click.
+                    state.start = None;
+                    state.end = None;
+                    if let (Some(s), Some(e)) = committed {
                         let msg = if s == e {
                             Message::SelectionChanged(None)
                         } else {
@@ -866,15 +891,12 @@ impl canvas::Program<Message> for TerminalCanvas<'_> {
         let mut overlay = Frame::new(renderer, bounds.size());
         self.draw_cursor_overlay(&mut overlay, m);
 
-        // Active in-progress drag takes priority; otherwise use the committed selection.
-        let sel: Option<((usize, usize), (usize, usize))> = if state.start.is_some()
-            && state.end.is_some()
-            && (state.dragging || state.start != state.end)
-        {
-            state.start.zip(state.end)
-        } else {
-            self.selection.map(|(c1, r1, c2, r2)| ((c1, r1), (c2, r2)))
-        };
+        let sel = effective_selection(
+            state.dragging,
+            state.start,
+            state.end,
+            self.selection,
+        );
         let want_ghost = !self.inline_suggestion.is_empty() && self.snapshot.cursor.visible;
 
         if let Some((s, e)) = sel {
@@ -1190,5 +1212,50 @@ mod search_match_tests {
         assert_eq!(shaping_for('a'), iced::widget::text::Shaping::Basic);
         assert_eq!(shaping_for('~'), iced::widget::text::Shaping::Basic);
         assert_eq!(shaping_for('中'), iced::widget::text::Shaping::Advanced);
+    }
+}
+
+#[cfg(test)]
+mod selection_state_tests {
+    use super::*;
+
+    /// The reported bug: after a finished drag the canvas kept its last
+    /// start/end (start != end), so the highlight painted forever — even with
+    /// the committed selection cleared, and across tab switches.
+    #[test]
+    fn stale_drag_state_never_paints_after_release() {
+        let stale_drag = (Some((2, 3)), Some((10, 5)));
+        assert_eq!(
+            effective_selection(false, stale_drag.0, stale_drag.1, None),
+            None,
+            "released drag must not render"
+        );
+        // Even when a committed selection exists, released drag state yields
+        // to it (same coords here, but the committed one is authoritative).
+        assert_eq!(
+            effective_selection(false, stale_drag.0, stale_drag.1, Some((1, 1, 2, 2))),
+            Some(((1, 1), (2, 2)))
+        );
+    }
+
+    #[test]
+    fn live_drag_paints_even_a_single_cell() {
+        assert_eq!(
+            effective_selection(true, Some((4, 4)), Some((4, 4)), None),
+            Some(((4, 4), (4, 4)))
+        );
+        assert_eq!(
+            effective_selection(true, Some((4, 4)), Some((9, 6)), Some((0, 0, 1, 1))),
+            Some(((4, 4), (9, 6)))
+        );
+    }
+
+    #[test]
+    fn committed_selection_paints_when_idle() {
+        assert_eq!(
+            effective_selection(false, None, None, Some((1, 2, 3, 4))),
+            Some(((1, 2), (3, 4)))
+        );
+        assert_eq!(effective_selection(false, None, None, None), None);
     }
 }
