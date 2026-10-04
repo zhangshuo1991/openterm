@@ -334,7 +334,12 @@ impl TerminalEngine for AlacrittyTerminalBuffer {
             rows[row][col] = TerminalCell {
                 row,
                 col,
-                ch: if indexed.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                // A tab's cursor advance is already reflected in the grid
+                // position; alacritty keeps the raw '\t' in the jumped-over
+                // cell. No font has a tab glyph, so materializing it here
+                // would paint tofu (the `ls -a` column-gap boxes) — the cell
+                // is blank space by definition.
+                ch: if indexed.flags.contains(Flags::WIDE_CHAR_SPACER) || indexed.c == '\t' {
                     ' '
                 } else {
                     indexed.c
@@ -698,5 +703,34 @@ mod tests {
             snapshot.cells[0][2].foreground,
             Some(TerminalColor { r: 1, g: 2, b: 3 })
         );
+    }
+}
+
+#[cfg(test)]
+mod tab_render_tests {
+    use super::*;
+
+    /// macOS `ls` in TTY mode aligns columns with TAB characters. The cells a
+    /// tab jumps over must materialize as SPACES in the snapshot — if they
+    /// keep the raw '\t', the renderer asks the font for a tab glyph and
+    /// paints tofu boxes (the reported `ls -a` defect).
+    #[test]
+    fn tab_expands_to_space_cells_in_snapshot() {
+        let mut buf = AlacrittyTerminalBuffer::new(TerminalSize { cols: 40, rows: 4 });
+        use TerminalEngine as _;
+        buf.write_remote_output(b".file\t\t\tApplications\r\n").unwrap();
+
+        let snap = buf.snapshot();
+        let row = &snap.cells[0];
+        let chars: Vec<char> = row.iter().map(|c| c.ch).collect();
+        assert!(
+            !chars.contains(&'\t'),
+            "snapshot must not contain raw tab cells: {chars:?}"
+        );
+        // .file (5) + 3 tabs (to cols 8/16/24) + Applications
+        assert_eq!(chars[5], ' ');
+        assert_eq!(chars[8], ' ');
+        assert_eq!(chars[16], ' ');
+        assert_eq!(&chars[24..36].iter().collect::<String>(), "Applications");
     }
 }
