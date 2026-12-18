@@ -526,6 +526,10 @@ fn transfer_row(t: &Transfer) -> Element<'_, Message> {
     };
 
     let right: Element<'_, Message> = match &t.status {
+        TransferStatus::Queued => row![
+            text("Queued").size(11).color(theme::text_muted()),
+            ctrl_button("Cancel", Message::TransferCancel(t.id), true),
+        ].spacing(8).align_y(iced::Alignment::Center).into(),
         TransferStatus::Active => {
             let known = t.total > 0;
             let frac = if known {

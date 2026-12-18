@@ -657,3 +657,148 @@ async fn pipelined_download_large_file() {
         payload.len() / 1024 / 1024
     );
 }
+
+/// Exercise the same leases and reconnect path as the desktop worker. Set
+/// OPENTERM_BATCH_COUNT=1000 for a longer queue than the old acquisition limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live SFTP stress test with intentional data connection loss"]
+async fn pooled_transfer_recovery() {
+    use openterm_ssh::{PoolConfig, SshConnectionPool, TransferSession};
+    use std::sync::atomic::AtomicU8;
+    let count: usize = std::env::var("OPENTERM_BATCH_COUNT")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(8);
+    let mb: usize = std::env::var("OPENTERM_TRANSFER_MB")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(16);
+    let mut route = route();
+    route.target_options.trust_unknown_host_keys = false;
+    route.target_options.host_key_policy = HostKeyPolicy::Strict {
+        known_hosts: std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+            .join(".ssh/known_hosts"),
+    };
+    let pool = Arc::new(
+        SshConnectionPool::new(route, PoolConfig::default())
+            .await
+            .unwrap(),
+    );
+    let primary = pool.primary();
+    let root = format!(
+        "/tmp/openterm-pool-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(root.rsplit('/').next().unwrap());
+    std::fs::create_dir(&dir).unwrap();
+    primary.create_dir(&root).await.unwrap();
+    eprintln!("test root {root}");
+    let test = tokio::spawn({
+        let (root, dir, primary, pool) = (root.clone(), dir.clone(), primary.clone(), pool.clone());
+        async move {
+            let started = std::time::Instant::now();
+            let source = dir.join("source");
+            let download = dir.join("download");
+            let remote = format!("{root}/large");
+            let payload: Vec<_> = (0..mb * 1024 * 1024)
+                .map(|i| ((i + i / 65536) % 251) as u8)
+                .collect();
+            std::fs::write(&source, &payload).unwrap();
+            // Stale same-length prefix, including a mismatch away from the edges.
+            let mut stale = payload[..512 * 1024].to_vec();
+            stale[300_000] ^= 1;
+            primary
+                .write_file(&format!("{remote}.part"), stale.clone())
+                .await
+                .unwrap();
+            primary.write_file(&remote, vec![9; 16]).await.unwrap();
+            std::fs::write(dir.join("download.part"), &stale).unwrap();
+            let mut lease = pool.acquire_data_connection().await.unwrap();
+            let small = dir.join("small");
+            std::fs::write(&small, &payload[..4096]).unwrap();
+            let mut batch = tokio::task::JoinSet::new();
+            for i in 0..count {
+                let (pool, local, remote) =
+                    (pool.clone(), small.clone(), format!("{root}/small-{i}"));
+                batch.spawn(async move {
+                    let mut data = pool.acquire_queued().await.unwrap();
+                    let (tx, _rx) = mpsc::channel(8);
+                    let n = TransferSession::Pooled(&mut data)
+                        .upload_file(&local, &remote, tx, Arc::new(AtomicU8::new(0)))
+                        .await
+                        .unwrap();
+                    assert_eq!(n, 4096);
+                });
+            }
+            for upload in [true, false] {
+                let original = lease.session().clone();
+                let (tx, mut rx) = mpsc::channel(8);
+                let cut = tokio::spawn(async move {
+                    let mut cut = false;
+                    while let Some(n) = rx.recv().await {
+                        if !cut && n >= 2 * 1024 * 1024 {
+                            original.disconnect().await.unwrap();
+                            cut = true;
+                        }
+                    }
+                    assert!(cut);
+                });
+                let mut session = TransferSession::Pooled(&mut lease);
+                let stop = Arc::new(AtomicU8::new(0));
+                let n = if upload {
+                    session.upload_file(&source, &remote, tx, stop).await
+                } else {
+                    session.download_file(&remote, &download, tx, stop).await
+                }
+                .unwrap();
+                assert_eq!(n, payload.len() as u64);
+                cut.await.unwrap();
+                assert!(primary.is_alive().await);
+                eprintln!(
+                    "upload={upload} recovered {n} bytes at {:?}",
+                    started.elapsed()
+                );
+            }
+            assert_eq!(pool.stats().await.total_evicted, 2);
+            assert!(
+                std::fs::read(&download).unwrap() == payload,
+                "roundtrip mismatch"
+            );
+            drop(lease);
+            while let Some(task) = batch.join_next().await {
+                task.unwrap();
+            }
+            let stats = pool.stats().await;
+            eprintln!(
+                "{count} uploads + {mb} MiB bidirectional recovery in {:?}, {stats:?}",
+                started.elapsed()
+            );
+            assert_eq!(stats.active_connections, 0);
+            assert_eq!(stats.waiting_requests, 0);
+            assert!(stats.total_created <= 5);
+            assert_eq!(primary.list_dir(&root).await.unwrap().len(), count + 1);
+            let check=primary.exec_capture(&format!("cd {root} && head -c 4096 large | sha256sum && sha256sum small-* | cut -d' ' -f1 | sort | uniq -c")).await.unwrap();
+            let hashes = String::from_utf8(check.stdout).unwrap();
+            let words: Vec<_> = hashes.split_whitespace().collect();
+            assert_eq!(words.len(), 4);
+            assert_eq!(words[0], words[3]);
+            assert_eq!(words[2], count.to_string());
+        }
+    });
+    let result = test.await;
+    // Only the uniquely created test directory contains these fixtures.
+    let clean = primary
+        .exec_capture(&format!(
+            "cd {root} && find . -maxdepth 1 -type f -delete && rmdir {root}"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(clean.exit_status, 0);
+    std::fs::remove_dir_all(dir).unwrap();
+    pool.shutdown().await;
+    result.unwrap();
+}

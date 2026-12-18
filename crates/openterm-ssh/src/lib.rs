@@ -14,6 +14,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex};
 
 pub mod connection_pool;
+mod transfer;
+pub use transfer::TransferSession;
 
 pub use connection_pool::{DataConnection, PoolConfig, PoolStats, SshConnectionPool};
 
@@ -1198,26 +1200,9 @@ impl RusshSession {
         progress: mpsc::Sender<u64>,
         stop: Arc<std::sync::atomic::AtomicU8>,
     ) -> Result<u64, SshError> {
-        let mut attempt = 0;
-        let mut backoff = TRANSFER_RETRY_BACKOFF;
-        loop {
-            attempt += 1;
-            let outcome = self
-                .download_attempt(remote_path, local_path, progress.clone(), stop.clone())
-                .await;
-            let error = match outcome {
-                Ok(bytes) => return Ok(bytes),
-                Err(error) => error,
-            };
-            let cancelled = stop.load(std::sync::atomic::Ordering::Relaxed) != 0;
-            if cancelled || !error.is_transient() || attempt >= TRANSFER_ATTEMPTS {
-                return Err(error);
-            }
-            // `download_attempt` left the `.part` as a contiguous prefix, so the
-            // next attempt continues from a file that is exactly right.
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(TRANSFER_RETRY_BACKOFF_MAX);
-        }
+        TransferSession::Direct(self)
+            .download_file(remote_path, local_path, progress, stop)
+            .await
     }
 
     /// One pass of [`Self::download_file`]: stream `[resume, total)` into the
@@ -1231,7 +1216,7 @@ impl RusshSession {
         stop: Arc<std::sync::atomic::AtomicU8>,
     ) -> Result<u64, SshError> {
         use std::os::unix::fs::FileExt;
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         // Queue behind other bulk transfers FIRST (see `bulk_sem`): waiting
         // here keeps channel permits free for interactive SFTP navigation.
@@ -1252,29 +1237,45 @@ impl RusshSession {
 
         // A dedicated SFTP channel as a RawSftpSession for positioned reads,
         // carrying the bulk request deadline rather than the interactive default.
-        let channel = self.handle.channel_open_session().await?;
-        channel.request_subsystem(true, "sftp").await?;
-        let raw = Arc::new(RawSftpSession::new_with_config(
-            channel.into_stream(),
-            Self::transfer_sftp_config(),
-        ));
-        raw.init().await?;
-
-        let total = raw.stat(remote_path).await?.attrs.size.unwrap_or(0);
-
-        // Resume from an existing `.part` when it is a valid prefix; otherwise
-        // start fresh (a stale/oversized `.part` is truncated).
+        let (raw, total, handle) = bounded(TRANSFER_REQUEST_TIMEOUT, async {
+            let channel = self.handle.channel_open_session().await?;
+            channel.request_subsystem(true, "sftp").await?;
+            let raw = Arc::new(RawSftpSession::new_with_config(
+                channel.into_stream(),
+                Self::transfer_sftp_config(),
+            ));
+            raw.init().await?;
+            let handle = raw
+                .open(remote_path, OpenFlags::READ, FileAttributes::default())
+                .await?
+                .handle;
+            let total = raw
+                .fstat(&handle)
+                .await?
+                .attrs
+                .size
+                .ok_or_else(|| std::io::Error::other("missing download size"))?;
+            Ok((raw, total, handle))
+        })
+        .await?;
         let part = part_path(local_path);
-        let existing = tokio::fs::metadata(&part)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let existing = match tokio::fs::symlink_metadata(&part).await {
+            Ok(m) if m.is_file() => m.len(),
+            Ok(_) => return Err(std::io::Error::other("unsafe download temporary path").into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.into()),
+        };
         let resume = if existing > 0 && existing <= total {
-            existing
+            tokio::select! {
+                offset=transfer::verified_prefix(&raw,&handle,&part,existing,&stop)=>offset?,
+                error=self.transport_closed()=>return Err(error),
+            }
         } else {
             0
         };
-
+        if stop.load(Ordering::Relaxed) != 0 {
+            return Ok(resume);
+        }
         let file = Arc::new(
             std::fs::OpenOptions::new()
                 .create(true)
@@ -1283,28 +1284,10 @@ impl RusshSession {
                 .open(&part)?,
         );
 
-        let handle = raw
-            .open(remote_path, OpenFlags::READ, FileAttributes::default())
-            .await?
-            .handle;
-
-        // Single throttled reporter task → monotonic cumulative progress even
-        // though chunks complete out of order across the window.
-        let counter = Arc::new(AtomicU64::new(resume));
-        let done = Arc::new(AtomicBool::new(false));
-        let reporter = {
-            let (counter, done, progress) = (counter.clone(), done.clone(), progress.clone());
-            tokio::spawn(async move {
-                loop {
-                    let _ = progress.send(counter.load(Ordering::Relaxed)).await;
-                    if done.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                let _ = progress.send(counter.load(Ordering::Relaxed)).await;
-            })
-        };
+        // Report from the parent so aborting a transfer cannot leave a
+        // detached timer holding the progress channel open forever.
+        let mut received = resume;
+        let _ = progress.send(received).await;
 
         // One flag per chunk records what is *known* written. Windowed writes
         // land at absolute offsets and finish out of order, so the file length
@@ -1349,38 +1332,47 @@ impl RusshSession {
                 let end = (offset + TRANSFER_CHUNK).min(total);
                 let chunk_start = offset;
                 let chunk_index = index;
-                let (raw, handle, file, counter, completed) = (
-                    raw.clone(),
-                    handle.clone(),
-                    file.clone(),
-                    counter.clone(),
-                    completed.clone(),
-                );
+                let (raw, handle, file, completed) =
+                    (raw.clone(), handle.clone(), file.clone(), completed.clone());
                 set.spawn(async move {
                     let mut cur = chunk_start;
                     while cur < end {
                         let want = (end - cur) as u32;
                         let data = raw.read(handle.clone(), cur, want).await?;
-                        if data.data.is_empty() {
-                            break; // unexpected early EOF
+                        if data.data.is_empty() || data.data.len() > want as usize {
+                            return Err(
+                                std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into()
+                            );
                         }
                         let read = data.data.len();
                         file.write_all_at(&data.data, cur)?;
                         cur += read as u64;
-                        counter.fetch_add(read as u64, Ordering::Relaxed);
                     }
                     // Only a fully fetched chunk is safe to resume past.
                     completed[chunk_index].store(true, Ordering::Release);
-                    Ok::<(), SshError>(())
+                    Ok::<u64, SshError>(end - chunk_start)
                 });
                 offset = end;
                 index += 1;
             }
 
             let mut aborted = false;
-            while let Some(joined) = set.join_next().await {
+            let closed = self.transport_closed();
+            tokio::pin!(closed);
+            while !set.is_empty() {
+                let joined = tokio::select! {
+                    joined=set.join_next()=>joined.expect("nonempty batch"),
+                    error=&mut closed, if failure.is_none()=> {
+                        failure=Some(error);
+                        set.abort_all();
+                        continue;
+                    }
+                };
                 match joined {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(n)) => {
+                        received += n;
+                        let _ = progress.send(received).await;
+                    }
                     Ok(Err(error)) => {
                         if failure.is_none() {
                             failure = Some(error);
@@ -1424,18 +1416,21 @@ impl RusshSession {
             }
         }
 
-        done.store(true, Ordering::Relaxed);
-        let _ = reporter.await;
         // Bounded teardown: on an unresponsive session a plain `close` would wait
         // out the bulk request deadline before returning.
-        let _ = bounded(OP_TIMEOUT, async {
-            let _ = raw.close(handle).await;
-            Ok::<(), SshError>(())
-        })
-        .await;
+        if !self.handle.is_closed() {
+            let _ = bounded(OP_TIMEOUT, async {
+                let _ = raw.close(handle).await;
+                Ok::<(), SshError>(())
+            })
+            .await;
+        }
         let _ = raw.close_session();
 
         if failure.is_none() && !stopped {
+            if received != total || file.metadata()?.len() != total {
+                return Err(std::io::Error::other("incomplete download").into());
+            }
             // Flush to disk and promote `.part` → final (overwriting any old file).
             file.sync_all()?;
             drop(file);
@@ -1459,7 +1454,7 @@ impl RusshSession {
     ///
     /// Bytes land in `<remote>.part`; on success it is renamed over `<remote>`.
     /// A remote `.part` that is a valid prefix is resumed rather than restarted,
-    /// and so is every retry. Writes are pipelined by russh-sftp's `File` (up to
+    /// and so is every retry. Writes are pipelined with request deadlines (up to
     /// [`TRANSFER_WRITE_WINDOW`] WRITE packets in flight) under the bulk request
     /// deadline. Reports cumulative bytes (including any resumed prefix).
     pub async fn upload_file(
@@ -1469,120 +1464,9 @@ impl RusshSession {
         progress: mpsc::Sender<u64>,
         stop: Arc<std::sync::atomic::AtomicU8>,
     ) -> Result<u64, SshError> {
-        let mut attempt = 0;
-        let mut backoff = TRANSFER_RETRY_BACKOFF;
-        loop {
-            attempt += 1;
-            let outcome = self
-                .upload_attempt(local_path, remote_path, progress.clone(), stop.clone())
-                .await;
-            let error = match outcome {
-                Ok(bytes) => return Ok(bytes),
-                Err(error) => error,
-            };
-            let cancelled = stop.load(std::sync::atomic::Ordering::Relaxed) != 0;
-            if cancelled || !error.is_transient() || attempt >= TRANSFER_ATTEMPTS {
-                return Err(error);
-            }
-            // The remote `.part` size is authoritative, so the next attempt
-            // continues from exactly the bytes the server acknowledged.
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(TRANSFER_RETRY_BACKOFF_MAX);
-        }
-    }
-
-    /// One pass of [`Self::upload_file`].
-    async fn upload_attempt(
-        &self,
-        local_path: &std::path::Path,
-        remote_path: &str,
-        progress: mpsc::Sender<u64>,
-        stop: Arc<std::sync::atomic::AtomicU8>,
-    ) -> Result<u64, SshError> {
-        use std::sync::atomic::Ordering;
-        // Queue behind other bulk transfers FIRST (see `bulk_sem`): waiting
-        // here keeps channel permits free for interactive SFTP navigation.
-        let _bulk_permit = self
-            .bulk_sem
-            .clone()
-            .acquire_owned()
+        TransferSession::Direct(self)
+            .upload_file(local_path, remote_path, progress, stop)
             .await
-            .expect("bulk semaphore closed");
-        let sftp = self
-            .open_sftp_guarded_with(Self::transfer_sftp_config())
-            .await?;
-        let result: Result<u64, SshError> = async {
-            let total = tokio::fs::metadata(local_path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
-            let part = format!("{remote_path}.part");
-            let existing = match sftp.metadata(&part).await {
-                Ok(m) => m.size.unwrap_or(0),
-                Err(_) => 0,
-            };
-            let resume = if existing > 0 && existing <= total {
-                existing
-            } else {
-                0
-            };
-            let mut local = tokio::fs::File::open(local_path).await?;
-            let mut remote = if resume > 0 {
-                let mut f = sftp
-                    .open_with_flags(&part, OpenFlags::WRITE | OpenFlags::CREATE)
-                    .await?;
-                local.seek(std::io::SeekFrom::Start(resume)).await?;
-                f.seek(std::io::SeekFrom::Start(resume)).await?;
-                f
-            } else {
-                sftp.open_with_flags(
-                    &part,
-                    OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE,
-                )
-                .await?
-            };
-            let mut transferred = resume;
-            let _ = progress.send(transferred).await;
-            let mut buffer = vec![0_u8; 256 * 1024];
-            let mut stopped = false;
-            loop {
-                // Cooperative stop: the sequential loop breaks at a clean byte
-                // boundary; the `.part` on the remote is a valid prefix that a
-                // later resume continues from. Nonzero token = pause or cancel.
-                if stop.load(Ordering::Relaxed) != 0 {
-                    stopped = true;
-                    break;
-                }
-                let read = local.read(&mut buffer).await?;
-                if read == 0 {
-                    break;
-                }
-                remote.write_all(&buffer[..read]).await?;
-                transferred += read as u64;
-                let _ = progress.send(transferred).await;
-            }
-            // Bounded, but NOT ignored: promoting the `.part` is only safe once
-            // the server acknowledged every write, so a failed or stalled flush
-            // must fail the attempt (the retry then resumes from the remote
-            // `.part` size) instead of renaming a short file into place. Bounding
-            // it keeps a dead session from waiting out the bulk deadline.
-            bounded(OP_TIMEOUT, async {
-                remote.flush().await?;
-                remote.shutdown().await?;
-                Ok::<(), SshError>(())
-            })
-            .await?;
-            if stopped {
-                // Leave `.part` in place for resume; don't promote to final.
-                return Ok(transferred);
-            }
-            let _ = sftp.remove_file(remote_path).await;
-            sftp.rename(&part, remote_path).await?;
-            Ok(transferred)
-        }
-        .await;
-        let _ = sftp.close().await;
-        result
     }
 
     pub async fn create_dir(&self, remote_path: &str) -> Result<(), SshError> {
@@ -1698,7 +1582,6 @@ impl RusshSession {
             }
         }
     }
-
 }
 
 async fn forward_tcp_stream(

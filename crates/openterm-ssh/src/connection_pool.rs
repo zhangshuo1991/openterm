@@ -36,8 +36,9 @@
 
 use crate::{ConnectRoute, RusshBackend, RusshSession, SshError};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// 连接池配置
 #[derive(Debug, Clone)]
@@ -92,308 +93,208 @@ pub struct PoolStats {
     pub waiting_requests: usize,
 }
 
-/// 池中连接的元数据
-struct PooledConnection {
-    session: Arc<RusshSession>,
-    /// 最后一次归还到池的时间
-    last_returned: Instant,
-    /// 此连接被复用的次数
-    reuse_count: u32,
-    /// 该连接占用的容量许可。
-    ///
-    /// 许可跟着连接走（空闲时也不释放），所以 `max_data_connections`
-    /// 才是「总连接数」的硬上限，而不是「同时在创建中的连接数」。
-    capacity: OwnedSemaphorePermit,
+// All critical sections are synchronous and contain no network I/O. Returning
+// a lease publishes the idle session BEFORE its permit wakes the next waiter.
+#[derive(Default)]
+struct State {
+    idle: Vec<(Arc<RusshSession>, Instant)>,
+    stats: PoolStats,
 }
 
-/// SSH 连接池
+struct Waiting(Arc<Mutex<State>>);
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().stats.waiting_requests -= 1;
+    }
+}
+
 pub struct SshConnectionPool {
-    /// 主连接：terminal PTY + 快速 SFTP
     primary: Arc<RusshSession>,
-
-    /// 数据连接池（空闲连接）
-    pool: Arc<Mutex<Vec<PooledConnection>>>,
-
-    /// 连接配置，用于创建新连接
-    route: ConnectRoute,
-
-    /// 配置参数
+    state: Arc<Mutex<State>>,
+    route: Arc<ConnectRoute>,
     config: PoolConfig,
-
-    /// 数据连接的总容量上限（空闲 + 使用中），防止握手风暴
-    capacity: Arc<Semaphore>,
-
-    /// 统计信息
-    stats: Arc<RwLock<PoolStats>>,
-
-    /// 健康检查任务的终止信号
-    shutdown: Arc<tokio::sync::Notify>,
+    slots: Arc<Semaphore>,
+    health: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl SshConnectionPool {
-    /// 创建连接池并建立主连接
     pub async fn new(route: ConnectRoute, config: PoolConfig) -> Result<Self, SshError> {
+        if config.max_data_connections == 0 {
+            return Err(SshError::Connection("empty data connection pool".into()));
+        }
         let primary = Arc::new(RusshBackend.connect_with_route(route.clone()).await?);
-
-        let pool = Arc::new(Mutex::new(Vec::new()));
-        let capacity = Arc::new(Semaphore::new(config.max_data_connections));
-        let stats = Arc::new(RwLock::new(PoolStats::default()));
-        let shutdown = Arc::new(tokio::sync::Notify::new());
-
-        let pool_instance = Self {
-            primary: primary.clone(),
-            pool: pool.clone(),
-            route: route.clone(),
-            config: config.clone(),
-            capacity,
-            stats: stats.clone(),
-            shutdown: shutdown.clone(),
-        };
-
-        // 启动健康检查后台任务
-        if config.enable_health_check {
-            let pool_weak = Arc::downgrade(&pool);
+        let state = Arc::new(Mutex::new(State::default()));
+        let health = config.enable_health_check.then(|| {
+            let state = state.clone();
             let interval = config.health_check_interval;
             let idle_timeout = config.idle_timeout;
-            let stats_weak = Arc::downgrade(&stats);
-            let shutdown_weak = Arc::downgrade(&shutdown);
-
             tokio::spawn(async move {
-                let Some(shutdown) = shutdown_weak.upgrade() else {
-                    return;
-                };
                 loop {
-                    tokio::select! {
-                        _ = tokio::time::sleep(interval) => {
-                            let Some(pool) = pool_weak.upgrade() else { break };
-                            let Some(stats) = stats_weak.upgrade() else { break };
-                            Self::health_check_round(pool, stats, idle_timeout).await;
-                        }
-                        _ = shutdown.notified() => {
-                            break;
+                    tokio::time::sleep(interval).await;
+                    // Snapshot only. Removing idle sessions while pinging would
+                    // let a simultaneous lease dial beyond the connection cap.
+                    let idle = state.lock().unwrap().idle.clone();
+                    for (session, returned) in idle {
+                        if returned.elapsed() > idle_timeout || !session.is_alive().await {
+                            let mut state = state.lock().unwrap();
+                            if let Some(i) = state
+                                .idle
+                                .iter()
+                                .position(|(s, t)| Arc::ptr_eq(s, &session) && *t == returned)
+                            {
+                                state.idle.swap_remove(i);
+                                state.stats.total_evicted += 1;
+                            }
                         }
                     }
                 }
-            });
-        }
-
-        Ok(pool_instance)
+            })
+        });
+        Ok(Self {
+            primary,
+            state,
+            route: Arc::new(route),
+            slots: Arc::new(Semaphore::new(config.max_data_connections)),
+            config,
+            health,
+        })
     }
 
-    /// 获取主连接（terminal + 交互式 SFTP）
     pub fn primary(&self) -> Arc<RusshSession> {
         self.primary.clone()
     }
 
-    /// 租借一个数据连接用于大文件传输
-    ///
-    /// 返回 RAII 包装的连接，Drop 时自动归还池中。池中有空闲连接就直接复用；
-    /// 否则在容量上限内新建。达到上限时最多等待 `acquire_timeout`。
     pub async fn acquire_data_connection(&self) -> Result<DataConnection, SshError> {
-        // 1. 复用空闲连接。空闲连接自己持有容量许可，所以这里不能再取许可。
-        if let Some(connection) = self.take_idle().await {
-            return Ok(connection);
-        }
+        self.acquire(Some(self.config.acquire_timeout)).await
+    }
 
-        // 2. 取一份容量做新连接，等别的传输归还。
-        let permit = match tokio::time::timeout(
-            self.config.acquire_timeout,
-            self.capacity.clone().acquire_owned(),
-        )
-        .await
-        {
-            Ok(Ok(permit)) => permit,
-            Ok(Err(_)) => {
-                return Err(SshError::Connection("connection pool closed".to_string()));
-            }
-            Err(_) => {
-                return Err(SshError::Connection(format!(
+    /// A queued file may legitimately wait behind hours of other transfers.
+    /// Only its dial and subsequent I/O have deadlines.
+    pub async fn acquire_queued(&self) -> Result<DataConnection, SshError> {
+        self.acquire(None).await
+    }
+
+    async fn acquire(&self, limit: Option<Duration>) -> Result<DataConnection, SshError> {
+        self.state.lock().unwrap().stats.waiting_requests += 1;
+        let waiting = Waiting(self.state.clone());
+        let wait = self.slots.clone().acquire_owned();
+        let permit = match limit {
+            Some(limit) => tokio::time::timeout(limit, wait).await.map_err(|_| {
+                SshError::Connection(format!(
                     "all {} data connections are busy; try again when a transfer finishes",
                     self.config.max_data_connections
-                )));
+                ))
+            })?,
+            None => wait.await,
+        }
+        .map_err(|_| SshError::Connection("connection pool closed".into()))?;
+        drop(waiting);
+        let idle = self.state.lock().unwrap().idle.pop();
+        let (session, reused) = match idle {
+            Some((session, _)) if session.is_alive().await => (session, true),
+            other => {
+                if other.is_some() {
+                    self.state.lock().unwrap().stats.total_evicted += 1;
+                }
+                (dial(&self.route).await?, false)
             }
         };
-
-        // 3. 等待期间可能已有连接归还；有就复用它，把刚取的许可还回去。
-        if let Some(connection) = self.take_idle().await {
-            drop(permit);
-            return Ok(connection);
+        let mut state = self.state.lock().unwrap();
+        if reused {
+            state.stats.total_reused += 1;
+        } else {
+            state.stats.total_created += 1;
         }
-
-        // 4. 真正新建连接。
-        let session = Arc::new(RusshBackend.connect_with_route(self.route.clone()).await?);
-        let mut stats = self.stats.write().await;
-        stats.total_created += 1;
-        stats.active_connections += 1;
-        drop(stats);
-
+        state.stats.active_connections += 1;
         Ok(DataConnection {
             session,
-            pool: self.pool.clone(),
-            stats: self.stats.clone(),
-            reuse_count: 0,
-            capacity: Some(permit),
+            state: self.state.clone(),
+            route: self.route.clone(),
+            _permit: permit,
         })
     }
 
-    /// Pop an idle connection that still answers, keeping the pool lock only for
-    /// the pop itself: the liveness ping is a network round trip and holding the
-    /// mutex across it would serialise every acquire behind the slowest peer.
-    async fn take_idle(&self) -> Option<DataConnection> {
-        loop {
-            let pooled = { self.pool.lock().await.pop() };
-            let Some(pooled) = pooled else {
-                let mut stats = self.stats.write().await;
-                stats.idle_connections = 0;
-                return None;
-            };
-
-            let alive = pooled.session.is_alive().await;
-            let mut stats = self.stats.write().await;
-            if alive {
-                stats.idle_connections = self.pool.lock().await.len();
-                stats.active_connections += 1;
-                stats.total_reused += 1;
-                return Some(DataConnection {
-                    session: pooled.session,
-                    pool: self.pool.clone(),
-                    stats: self.stats.clone(),
-                    reuse_count: pooled.reuse_count + 1,
-                    capacity: Some(pooled.capacity),
-                });
-            }
-            // Dead connection: drop it (releasing its capacity permit) and look
-            // for another.
-            stats.total_evicted += 1;
-        }
-    }
-
-    /// 获取连接池统计信息
     pub async fn stats(&self) -> PoolStats {
-        self.stats.read().await.clone()
+        let state = self.state.lock().unwrap();
+        PoolStats {
+            idle_connections: state.idle.len(),
+            ..state.stats.clone()
+        }
     }
 
-    /// 健康检查：移除死连接和超时空闲连接
-    async fn health_check_round(
-        pool: Arc<Mutex<Vec<PooledConnection>>>,
-        stats: Arc<RwLock<PoolStats>>,
-        idle_timeout: Duration,
-    ) {
-        // Take the whole set out of the pool first: the liveness ping below is a
-        // network round trip, and holding the lock across it would block every
-        // acquire for the length of that trip.
-        let candidates = {
-            let mut pool = pool.lock().await;
-            std::mem::take(&mut *pool)
-        };
-
-        let now = Instant::now();
-        let mut evicted = 0_usize;
-        let mut alive = Vec::with_capacity(candidates.len());
-        for connection in candidates {
-            if now.duration_since(connection.last_returned) > idle_timeout {
-                evicted += 1; // 空闲超时（丢弃会释放其容量许可）
-                continue;
-            }
-            if connection.session.is_alive().await {
-                alive.push(connection);
-            } else {
-                evicted += 1;
-            }
-        }
-
-        let kept = alive.len();
-        {
-            let mut pool = pool.lock().await;
-            pool.extend(alive);
-        }
-        let mut stats = stats.write().await;
-        stats.idle_connections = kept;
-        stats.total_evicted += evicted as u64;
-    }
-
-    /// 连接池当前的空闲/使用中数量（无网络 I/O）。
     pub async fn snapshot(&self) -> PoolStats {
-        let mut stats = self.stats.read().await.clone();
-        stats.idle_connections = self.pool.lock().await.len();
-        stats
+        self.stats().await
     }
 
-    /// 优雅关闭连接池：断开所有连接，停止健康检查
     pub async fn shutdown(&self) {
-        self.shutdown.notify_one();
-
-        let mut pool = self.pool.lock().await;
-        for conn in pool.drain(..) {
-            let _ = conn.session.disconnect().await;
+        self.slots.close();
+        if let Some(task) = &self.health {
+            task.abort();
         }
-
+        let idle = std::mem::take(&mut self.state.lock().unwrap().idle);
+        for (session, _) in idle {
+            let _ = session.disconnect().await;
+        }
         let _ = self.primary.disconnect().await;
     }
 }
 
 impl Drop for SshConnectionPool {
     fn drop(&mut self) {
-        // 通知健康检查任务退出
-        self.shutdown.notify_one();
+        self.slots.close();
+        if let Some(task) = &self.health {
+            task.abort();
+        }
     }
 }
 
-/// RAII 封装的数据连接：传输结束后自动归还池
+async fn dial(route: &ConnectRoute) -> Result<Arc<RusshSession>, SshError> {
+    // Include authentication and jump host setup in the overall deadline.
+    let limit = route.target_options.timeout * 3
+        + route
+            .jump
+            .as_ref()
+            .map_or(Duration::ZERO, |(_, options)| options.timeout * 3);
+    super::bounded(limit, RusshBackend.connect_with_route(route.clone()))
+        .await
+        .map(Arc::new)
+}
+
 pub struct DataConnection {
     session: Arc<RusshSession>,
-    pool: Arc<Mutex<Vec<PooledConnection>>>,
-    stats: Arc<RwLock<PoolStats>>,
-    reuse_count: u32,
-    /// 该连接占用的容量许可；归还到池时一起交回，Drop 时自动释放。
-    capacity: Option<OwnedSemaphorePermit>,
+    state: Arc<Mutex<State>>,
+    route: Arc<ConnectRoute>,
+    _permit: OwnedSemaphorePermit,
 }
 
 impl DataConnection {
-    /// 获取底层 SSH 会话
     pub fn session(&self) -> &Arc<RusshSession> {
         &self.session
     }
 
-    /// 显式归还连接（通常不需要，Drop 时自动归还）
     pub async fn release(self) {
-        // Drop 会自动调用，这里提供显式接口方便测试
         drop(self);
+    }
+
+    /// Replace only this lease's transport. Keep the slot across retries.
+    pub(crate) async fn reconnect(&mut self) -> Result<(), SshError> {
+        let _ = self.session.disconnect().await;
+        self.session = dial(&self.route).await?;
+        let mut state = self.state.lock().unwrap();
+        state.stats.total_created += 1;
+        state.stats.total_evicted += 1;
+        Ok(())
     }
 }
 
 impl Drop for DataConnection {
     fn drop(&mut self) {
-        let session = self.session.clone();
-        let pool = self.pool.clone();
-        let stats = self.stats.clone();
-        let reuse_count = self.reuse_count;
-        let capacity = self.capacity.take();
-
-        match capacity {
-            // 正常归还：连接与容量许可一起回到池中。
-            Some(capacity) => {
-                tokio::spawn(async move {
-                    let mut pool = pool.lock().await;
-                    pool.push(PooledConnection {
-                        session,
-                        last_returned: Instant::now(),
-                        reuse_count,
-                        capacity,
-                    });
-
-                    let mut stats = stats.write().await;
-                    stats.idle_connections = pool.len();
-                    stats.active_connections = stats.active_connections.saturating_sub(1);
-                });
-            }
-            // 已经归还过（或池已关闭）：让会话随 Drop 关闭，容量自动释放。
-            None => {
-                tokio::spawn(async move {
-                    let mut stats = stats.write().await;
-                    stats.active_connections = stats.active_connections.saturating_sub(1);
-                });
-            }
+        let mut state = self.state.lock().unwrap();
+        state.stats.active_connections -= 1;
+        if !self._permit.semaphore().is_closed() && !self.session.handle.is_closed() {
+            state.idle.push((self.session.clone(), Instant::now()));
+        } else {
+            state.stats.total_evicted += 1;
         }
     }
 }
@@ -402,11 +303,7 @@ impl Drop for DataConnection {
 mod tests {
     use super::*;
 
-    /// The pool's capacity is a hard cap on *connections*, not on dials in
-    /// flight: an idle connection keeps its permit, so `max_data_connections`
-    /// connections can never be exceeded no matter how many callers arrive at
-    /// once. Exercised against the permit accounting directly because dialling
-    /// needs a server.
+    /// A lease holds its slot through dial, transfer and return.
     #[tokio::test]
     async fn capacity_permits_bound_idle_plus_active_connections() {
         let capacity = Arc::new(Semaphore::new(2));

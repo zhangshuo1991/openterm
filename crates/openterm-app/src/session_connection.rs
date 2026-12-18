@@ -63,9 +63,7 @@ impl SessionConnection {
     pub async fn acquire_transfer_connection(&self) -> Result<TransferConnection, SshError> {
         match self {
             Self::Legacy { session } => Ok(TransferConnection::Legacy(session.clone())),
-            Self::Pooled { pool } => Ok(TransferConnection::Pooled(
-                pool.acquire_data_connection().await?,
-            )),
+            Self::Pooled { pool } => Ok(TransferConnection::Pooled(pool.acquire_queued().await?)),
         }
     }
 
@@ -88,6 +86,13 @@ pub enum TransferConnection {
 }
 
 impl TransferConnection {
+    pub fn transfer_session(&mut self) -> openterm_ssh::TransferSession<'_> {
+        match self {
+            Self::Legacy(session) => openterm_ssh::TransferSession::Direct(session),
+            Self::Pooled(data) => openterm_ssh::TransferSession::Pooled(data),
+        }
+    }
+
     /// 获取底层 session
     pub fn session(&self) -> &Arc<RusshSession> {
         match self {

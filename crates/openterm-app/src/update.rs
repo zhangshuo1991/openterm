@@ -3,8 +3,9 @@
 
 use iced::{animation::Animation, clipboard, Task};
 
-use crate::connection::{Command, ConnectParams, Event as ConnEvent};
+use crate::connection::{Command, ConnectParams, Direction, Event as ConnEvent, Transfer};
 use crate::message::Message;
+use crate::session::TransferStatus;
 use crate::session::{Failure, FailureKind, Phase, SessionConfig};
 use crate::{persist_host, App};
 
@@ -635,39 +636,26 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             sftp_refresh(app)
         }
         Message::SftpDownloadSelected => {
-            start_download(app);
+            start_transfers(app, Direction::Download);
             Task::none()
         }
         Message::TransferPause(id) => {
-            // Optimistic feedback: mark "Pausing…" immediately so the row reacts
-            // to the click even though the worker must drain in-flight chunks
-            // before it confirms with TransferPaused.
-            if let Some(session) = app.active_session_mut() {
-                if let Some(t) = session.transfers.iter_mut().find(|t| t.id == id) {
-                    if t.status == crate::session::TransferStatus::Active {
-                        t.pause_requested = true;
-                    }
+            if transfer_control(app, Command::SftpPauseTransfer { id }) {
+                if let Some(t) = app
+                    .active_session_mut()
+                    .and_then(|s| s.transfers.iter_mut().find(|t| t.id == id))
+                {
+                    t.pause_requested = true;
                 }
             }
-            transfer_control(
-                app,
-                id,
-                crate::connection::Command::SftpPauseTransfer { id },
-            );
             Task::none()
         }
         Message::TransferCancel(id) => {
-            // Optimistic feedback: drop the row now; the worker removes the
-            // `.part` and emits TransferCanceled (a no-op for the already-gone
-            // row). Works whether the transfer is active or paused.
-            if let Some(session) = app.active_session_mut() {
-                session.transfers.retain(|t| t.id != id);
+            if transfer_control(app, Command::SftpCancelTransfer { id }) {
+                if let Some(session) = app.active_session_mut() {
+                    session.transfers.retain(|t| t.id != id);
+                }
             }
-            transfer_control(
-                app,
-                id,
-                crate::connection::Command::SftpCancelTransfer { id },
-            );
             Task::none()
         }
         Message::TransferResume(id) => {
@@ -710,7 +698,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::SftpUploadSelected => {
-            start_upload(app);
+            start_transfers(app, Direction::Upload);
             Task::none()
         }
         // Context menu + quick operations.
@@ -736,12 +724,12 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::SftpMenuDownload => {
             app.sftp_menu = None;
-            start_download(app);
+            start_transfers(app, Direction::Download);
             Task::none()
         }
         Message::SftpMenuUpload => {
             app.sftp_menu = None;
-            start_upload(app);
+            start_transfers(app, Direction::Upload);
             Task::none()
         }
         Message::SftpMenuDelete => {
@@ -2349,73 +2337,128 @@ fn refresh_local_active(app: &mut App) {
     }
 }
 
-/// Start streamed downloads of all selected remote files into the local dir.
-fn start_download(app: &mut App) {
-    let mut next_id = app.next_transfer_id;
-    let Some(session) = app.active_session() else {
-        return;
-    };
-    let Some(tx) = &session.cmd_tx else {
-        return;
-    };
-    // Collect first so we don't hold a borrow while bumping next_transfer_id.
-    let mut queued = 0u64;
-    for &i in &session.selected_remote {
-        let Some(entry) = session.remote_files.get(i) else {
-            continue;
-        };
-        let is_dir = matches!(entry.kind, openterm_ssh::RemoteFileKind::Directory);
-        let _ = tx.try_send(Command::SftpDownload {
-            id: next_id,
-            name: entry.name.clone(),
-            remote: join_remote(&session.remote_path, &entry.name),
-            local: join_local(&session.local_path, &entry.name),
-            // A directory's total is computed by the actor while walking it.
-            size: if is_dir { 0 } else { entry.size.unwrap_or(0) },
-            is_dir,
-        });
-        next_id += 1;
-        queued += 1;
+/// Submit exactly one batch. Reserve a command slot before showing any
+/// queued rows, so a saturated or closed worker cannot silently lose files.
+fn start_transfers(app: &mut App, direction: Direction) {
+    let mut next = app.next_transfer_id;
+    if let Some(session) = app.active_session_mut() {
+        queue_selection(session, direction, &mut next);
+        app.next_transfer_id = next;
     }
-    app.next_transfer_id += queued;
 }
 
-/// Start streamed uploads of all selected local files into the remote dir.
-fn start_upload(app: &mut App) {
-    let mut next_id = app.next_transfer_id;
-    let Some(session) = app.active_session() else {
+fn queue_selection(session: &mut crate::session::Session, direction: Direction, next: &mut u64) {
+    let mut id = *next;
+    if session.phase != Phase::Connected {
+        session.sftp_status = "Not connected".into();
         return;
-    };
-    let Some(tx) = &session.cmd_tx else {
-        return;
-    };
-    let mut queued = 0u64;
-    for &i in &session.selected_local {
-        let Some(entry) = session.local_files.get(i) else {
-            continue;
-        };
-        let _ = tx.try_send(Command::SftpUpload {
-            id: next_id,
-            name: entry.name.clone(),
-            local: entry.path.display().to_string(),
-            remote: join_remote(&session.remote_path, &entry.name),
-            // A directory's total is computed by the actor while walking it.
-            size: if entry.is_dir { 0 } else { entry.size },
-            is_dir: entry.is_dir,
-        });
-        next_id += 1;
-        queued += 1;
     }
-    app.next_transfer_id += queued;
+    let Some(tx) = &session.cmd_tx else { return };
+    let Ok(slot) = tx.try_reserve() else {
+        session.sftp_status = "Could not queue selection. Please retry.".into();
+        return;
+    };
+    let mut batch = Vec::new();
+    let mut destinations: std::collections::HashSet<_> = session
+        .transfers
+        .iter()
+        .filter(|t| {
+            t.direction == direction
+                && matches!(
+                    t.status,
+                    TransferStatus::Active | TransferStatus::Queued | TransferStatus::Paused
+                )
+        })
+        .map(|t| {
+            if direction == Direction::Upload {
+                t.remote.clone()
+            } else {
+                t.local.clone()
+            }
+        })
+        .collect();
+    let selection = match direction {
+        Direction::Upload => &session.selected_local,
+        Direction::Download => &session.selected_remote,
+    };
+    for &i in selection {
+        let (name, local, size, is_dir) = match direction {
+            Direction::Upload => {
+                let Some(e) = session.local_files.get(i) else {
+                    continue;
+                };
+                (
+                    e.name.clone(),
+                    e.path.display().to_string(),
+                    e.size,
+                    e.is_dir,
+                )
+            }
+            Direction::Download => {
+                let Some(e) = session.remote_files.get(i) else {
+                    continue;
+                };
+                (
+                    e.name.clone(),
+                    join_local(&session.local_path, &e.name),
+                    e.size.unwrap_or(0),
+                    matches!(e.kind, openterm_ssh::RemoteFileKind::Directory),
+                )
+            }
+        };
+        let remote = join_remote(&session.remote_path, &name);
+        if !destinations.insert(if direction == Direction::Upload {
+            remote.clone()
+        } else {
+            local.clone()
+        }) {
+            continue;
+        }
+        let size = if is_dir { 0 } else { size };
+        batch.push(Transfer {
+            id,
+            direction,
+            remote: remote.clone(),
+            local: local.clone(),
+            size,
+            is_dir,
+        });
+        session.transfers.push(crate::session::Transfer {
+            id,
+            name,
+            direction,
+            remote,
+            local,
+            total: size,
+            is_dir,
+            transferred: 0,
+            speed_bps: 0.0,
+            status: TransferStatus::Queued,
+            started_at: std::time::Instant::now(),
+            finished_at: None,
+            pause_requested: false,
+        });
+        id += 1;
+    }
+    session.transfers.rotate_right(batch.len());
+    slot.send(Command::SftpBatch(batch));
+    *next = id;
 }
 
 /// Send a pause/cancel command for a transfer to the active session's worker.
-fn transfer_control(app: &mut App, _id: u64, command: crate::connection::Command) {
-    if let Some(session) = app.active_session() {
-        if let Some(tx) = &session.cmd_tx {
-            let _ = tx.try_send(command);
-        }
+fn transfer_control(app: &mut App, command: Command) -> bool {
+    let Some(session) = app.active_session_mut() else {
+        return false;
+    };
+    if session
+        .cmd_tx
+        .as_ref()
+        .is_some_and(|tx| tx.try_send(command).is_ok())
+    {
+        return true;
     }
+    session.sftp_status = "Could not send transfer command. Please retry.".into();
+    false
 }
 
 /// Resume a paused transfer by re-issuing the original download/upload command
@@ -2431,42 +2474,23 @@ fn resume_transfer(app: &mut App, id: u64) {
     if t.status != crate::session::TransferStatus::Paused {
         return;
     }
-    // Flip the row back to Active; the worker will emit fresh progress.
-    t.status = crate::session::TransferStatus::Active;
+    let Some(tx) = &session.cmd_tx else { return };
+    let command = Command::SftpBatch(vec![Transfer {
+        id,
+        direction: t.direction,
+        remote: t.remote.clone(),
+        local: t.local.clone(),
+        size: t.total,
+        is_dir: t.is_dir,
+    }]);
+    if tx.try_send(command).is_err() {
+        session.sftp_status = "Could not resume transfer. Please retry.".into();
+        return;
+    }
+    t.status = TransferStatus::Queued;
     t.finished_at = None;
     t.speed_bps = 0.0;
     t.pause_requested = false;
-    let (direction, name, remote, local, size, is_dir) = (
-        t.direction,
-        t.name.clone(),
-        t.remote.clone(),
-        t.local.clone(),
-        t.total,
-        t.is_dir,
-    );
-    if let Some(tx) = &session.cmd_tx {
-        let command = match direction {
-            crate::connection::Direction::Download => crate::connection::Command::SftpDownload {
-                id,
-                name,
-                remote,
-                local,
-                // Total is already known; pass it so the bar keeps its total.
-                // The `.part` on disk is what actually drives the resume offset.
-                size,
-                is_dir,
-            },
-            crate::connection::Direction::Upload => crate::connection::Command::SftpUpload {
-                id,
-                name,
-                local,
-                remote,
-                size,
-                is_dir,
-            },
-        };
-        let _ = tx.try_send(command);
-    }
 }
 
 /// Delete all selected remote entries over the live connection.
@@ -2919,46 +2943,18 @@ fn handle_conn_event(app: &mut App, event: ConnEvent) -> Task<Message> {
             session.refresh_local(sort, sort_asc);
             return sftp_refresh(app);
         }
-        ConnEvent::TransferStarted {
-            id,
-            name,
-            direction,
-            total,
-            remote,
-            local,
-            is_dir,
-            ..
-        } => {
+        ConnEvent::TransferStarted { id, total, .. } => {
             crate::smoke::record(&smoke, "transfer_started");
-            // A resume re-issues TransferStarted with the same id: update the
-            // existing row in place rather than inserting a duplicate.
-            if let Some(t) = session.transfers.iter_mut().find(|t| t.id == id) {
-                t.status = crate::session::TransferStatus::Active;
+            // Rows exist from submission. Do not resurrect a cancelled row.
+            if let Some(i) = session.transfers.iter().position(|t| t.id == id) {
+                let mut t = session.transfers.remove(i);
+                t.status = TransferStatus::Active;
+                t.started_at = std::time::Instant::now();
                 t.finished_at = None;
                 if total > 0 {
                     t.total = total;
                 }
-            } else {
-                session.transfers.insert(
-                    0,
-                    crate::session::Transfer {
-                        id,
-                        name,
-                        direction,
-                        total,
-                        transferred: 0,
-                        speed_bps: 0.0,
-                        status: crate::session::TransferStatus::Active,
-                        started_at: std::time::Instant::now(),
-                        finished_at: None,
-                        remote,
-                        local,
-                        is_dir,
-                        pause_requested: false,
-                    },
-                );
-                // Cap history length.
-                session.transfers.truncate(40);
+                session.transfers.insert(0, t);
             }
         }
         ConnEvent::TransferProgress {
@@ -2991,9 +2987,28 @@ fn handle_conn_event(app: &mut App, event: ConnEvent) -> Task<Message> {
                     }
                 }
             }
-            // A finished transfer changes both panes (new file present).
-            session.refresh_local(sort, sort_asc);
-            return sftp_refresh(app);
+            // Only completed history is bounded. Coalesce the directory
+            // reloads so a thousand files don't trigger a thousand listings.
+            let mut completed = 0;
+            session.transfers.retain(|t| {
+                if t.status != TransferStatus::Done {
+                    return true;
+                }
+                completed += 1;
+                completed <= 40
+            });
+            if !session
+                .transfers
+                .iter()
+                .any(|t| matches!(t.status, TransferStatus::Queued | TransferStatus::Active))
+            {
+                session.refresh_local(sort, sort_asc);
+                if session.sftp_open {
+                    if let Some(tx) = &session.cmd_tx {
+                        let _ = tx.try_send(Command::SftpList(session.remote_path.clone()));
+                    }
+                }
+            }
         }
         ConnEvent::TransferPaused {
             id, transferred, ..
@@ -3080,6 +3095,12 @@ fn handle_conn_event(app: &mut App, event: ConnEvent) -> Task<Message> {
         ConnEvent::Closed { clean, .. } => {
             let auto_reconnect = app.on_disconnect == crate::session::OnDisconnect::AutoReconnect;
             session.on_closed(clean, auto_reconnect);
+            for t in &mut session.transfers {
+                if matches!(t.status, TransferStatus::Queued | TransferStatus::Active) {
+                    t.status = TransferStatus::Failed("SSH session closed".into());
+                    t.finished_at = Some(std::time::Instant::now());
+                }
+            }
             session.monitor_panel = None;
             session.processes.clear();
             session.connected_at = None;
@@ -3205,6 +3226,14 @@ fn handle_conn_event(app: &mut App, event: ConnEvent) -> Task<Message> {
     }
     if open_sftp_after {
         app.smoke_sftp_pending = false;
+        if let Some(session) = app.active_session_mut() {
+            if let Ok(remote) = std::env::var("OPENTERM_SMOKE_REMOTE_DIR") {
+                session.remote_path = remote;
+            }
+            if let Ok(local) = std::env::var("OPENTERM_SMOKE_LOCAL_DIR") {
+                session.local_path = local;
+            }
+        }
         return update(app, Message::ToggleSftp);
     }
     if let Some(file_index) = download_after {
@@ -3213,7 +3242,7 @@ fn handle_conn_event(app: &mut App, event: ConnEvent) -> Task<Message> {
             session.selected_remote.clear();
             session.selected_remote.insert(file_index);
         }
-        start_download(app);
+        start_transfers(app, Direction::Download);
     }
     if open_menu_after {
         app.smoke_open_menu = false;
@@ -3339,6 +3368,39 @@ mod tests {
     use super::detect_double_click;
     use crate::session::SftpSide;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn selection_uses_one_slot_and_rejects_a_full_queue_without_phantom_rows() {
+        use super::*;
+        let mut session =
+            crate::session::Session::new(1, SessionConfig::blank("u".into(), "k".into()), 80, 24);
+        session.phase = Phase::Connected;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        session.cmd_tx = Some(tx);
+        session.local_files = (0..1000)
+            .map(|i| crate::session::LocalEntry {
+                name: i.to_string(),
+                path: i.to_string().into(),
+                is_dir: false,
+                size: 1,
+                modified: 0,
+            })
+            .collect();
+        session.selected_local = (0..1000).collect();
+        let mut next = 42;
+        queue_selection(&mut session, Direction::Upload, &mut next);
+        assert_eq!(next, 1042);
+        assert_eq!(session.transfers.len(), 1000);
+        session.remote_path = "/different".into();
+        queue_selection(&mut session, Direction::Upload, &mut next);
+        assert_eq!(next, 1042);
+        assert_eq!(session.transfers.len(), 1000);
+        assert!(session.sftp_status.contains("retry"));
+        let Command::SftpBatch(batch) = rx.try_recv().unwrap() else {
+            panic!("missing batch")
+        };
+        assert_eq!(batch.len(), 1000);
+    }
 
     #[test]
     fn double_click_requires_same_row_within_threshold() {

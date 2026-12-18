@@ -23,14 +23,18 @@ impl SmokeConfig {
         }
         let host = std::env::var("OPENTERM_SMOKE_HOST").ok()?;
         let user = std::env::var("OPENTERM_SMOKE_USER").unwrap_or_else(|_| "root".to_string());
-        let password = std::env::var("OPENTERM_TEST_PASSWORD").unwrap_or_default();
 
         let mut config = SessionConfig::blank(user, crate::default_key_path());
         config.name = "smoke".to_string();
         config.host = host;
         config.port = std::env::var("OPENTERM_SMOKE_PORT").unwrap_or_else(|_| "22".to_string());
-        config.auth = AuthMode::Password;
-        config.password = password;
+        if let Ok(key) = std::env::var("OPENTERM_TEST_KEY") {
+            config.auth = AuthMode::Key;
+            config.key_path = key;
+        } else {
+            config.auth = AuthMode::Password;
+            config.password = std::env::var("OPENTERM_TEST_PASSWORD").unwrap_or_default();
+        }
 
         let smoke = SmokeConfig {
             status_path: std::env::var_os("OPENTERM_SMOKE_STATUS").map(PathBuf::from),

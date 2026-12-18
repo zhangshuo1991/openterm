@@ -116,28 +116,8 @@ pub enum Command {
     Resize { cols: u16, rows: u16 },
     /// List a remote directory over the live connection.
     SftpList(String),
-    /// Download a remote file to a local path (streamed, with progress).
-    SftpDownload {
-        id: u64,
-        name: String,
-        remote: String,
-        local: String,
-        /// Size known from the listing (0 = unknown, query it).
-        size: u64,
-        /// True when `remote` is a directory: transfer the whole tree.
-        is_dir: bool,
-    },
-    /// Upload a local file to a remote path (streamed, with progress).
-    SftpUpload {
-        id: u64,
-        name: String,
-        local: String,
-        remote: String,
-        /// Size known from local metadata (0 = unknown, query it).
-        size: u64,
-        /// True when `local` is a directory: transfer the whole tree.
-        is_dir: bool,
-    },
+    /// One command per selection, regardless of the number of files.
+    SftpBatch(Vec<Transfer>),
     /// Create a remote directory.
     SftpMkdir(String),
     /// Pause an in-flight transfer at a safe point, keeping its `.part` so it
@@ -207,15 +187,7 @@ pub enum Event {
     TransferStarted {
         session_id: u64,
         id: u64,
-        name: String,
-        direction: Direction,
         total: u64,
-        /// Resolved remote path (for rebuilding a resume command).
-        remote: String,
-        /// Resolved local path (for rebuilding a resume command).
-        local: String,
-        /// Whether this transfer is a whole directory tree.
-        is_dir: bool,
     },
     /// Progress update for a streamed transfer (throttled).
     TransferProgress {
@@ -526,53 +498,19 @@ async fn run_connection(
                     let session = session_conn.quick_sftp_session();
                     bg_tasks.push(spawn_sftp_list(session_id, session, out.clone(), path));
                 }
-                Some(Command::SftpDownload { id, name, remote, local, size, is_dir }) => {
-                    let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
-                    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
-                    let finalized = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    transfers.insert(id, TransferCtl {
-                        mode: mode.clone(),
-                        running: running.clone(),
-                        finalized: finalized.clone(),
-                        remote: remote.clone(),
-                        local: local.clone(),
-                        direction: Direction::Download,
-                    });
-                    // Bulk transfers run on the pool's data connection, never on
-                    // the terminal's.
-                    bg_tasks.push(spawn_transfer(
-                        session_id,
-                        session_conn.clone(),
-                        out.clone(),
-                        Transfer { id, name, direction: Direction::Download, remote, local, size, is_dir },
-                        mode,
-                        running,
-                        finalized,
-                    ));
-                }
-                Some(Command::SftpUpload { id, name, local, remote, size, is_dir }) => {
-                    let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
-                    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
-                    let finalized = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    transfers.insert(id, TransferCtl {
-                        mode: mode.clone(),
-                        running: running.clone(),
-                        finalized: finalized.clone(),
-                        remote: remote.clone(),
-                        local: local.clone(),
-                        direction: Direction::Upload,
-                    });
-                    // Bulk transfers run on the pool's data connection, never on
-                    // the terminal's.
-                    bg_tasks.push(spawn_transfer(
-                        session_id,
-                        session_conn.clone(),
-                        out.clone(),
-                        Transfer { id, name, direction: Direction::Upload, remote, local, size, is_dir },
-                        mode,
-                        running,
-                        finalized,
-                    ));
+                Some(Command::SftpBatch(batch)) => {
+                    for t in batch {
+                        let ctl = TransferCtl {
+                            mode: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                            running: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                            finalized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                            remote:t.remote.clone(), local:t.local.clone(), direction:t.direction,
+                        };
+                        let id=t.id;
+                        bg_tasks.push(spawn_transfer(session_id,session_conn.clone(),out.clone(),t,
+                            ctl.mode.clone(),ctl.running.clone(),ctl.finalized.clone()));
+                        transfers.insert(id,ctl);
+                    }
                 }
                 Some(Command::SftpPauseTransfer { id }) => {
                     // Cooperative pause: mode=1 → the running task stops at its
@@ -721,7 +659,11 @@ async fn run_connection(
                 // Prune finished background tasks to avoid unbounded memory growth.
                 // Over a long session with many SFTP ops, bg_tasks could accumulate
                 // thousands of completed JoinHandles (~72 bytes each) if not cleaned.
+                let before=bg_tasks.len();
                 bg_tasks.retain(|h| !h.is_finished());
+                if bg_tasks.len()!=before {
+                    transfers.retain(|_,ctl| !ctl.finalized.load(std::sync::atomic::Ordering::SeqCst));
+                }
             }
         }
     };
@@ -793,16 +735,16 @@ fn spawn_sftp_list(
     });
 }
 
-struct Transfer {
-    id: u64,
-    name: String,
-    direction: Direction,
-    remote: String,
-    local: String,
+#[derive(Debug, Clone)]
+pub struct Transfer {
+    pub id: u64,
+    pub direction: Direction,
+    pub remote: String,
+    pub local: String,
     /// Known size from the caller (0 = unknown).
-    size: u64,
+    pub size: u64,
     /// True when this transfer is a whole directory tree.
-    is_dir: bool,
+    pub is_dir: bool,
 }
 
 /// Actor-side control handle for one transfer. `mode` is the cooperative stop
@@ -843,19 +785,14 @@ fn spawn_transfer(
         // is returned to the pool when `transfer` drops at the end of this task,
         // and because it is not the terminal's connection, a transfer that dies
         // cannot take the interactive session with it.
-        let transfer = match conn.acquire_transfer_connection().await {
+        let mut transfer = match conn.acquire_transfer_connection().await {
             Ok(transfer) => transfer,
             Err(error) => {
                 let _ = out
                     .send(Event::TransferStarted {
                         session_id,
                         id: t.id,
-                        name: t.name.clone(),
-                        direction: t.direction,
                         total: 0,
-                        remote: t.remote.clone(),
-                        local: t.local.clone(),
-                        is_dir: t.is_dir,
                     })
                     .await;
                 let _ = out
@@ -866,9 +803,23 @@ fn spawn_transfer(
                     })
                     .await;
                 running.store(false, std::sync::atomic::Ordering::SeqCst);
+                finalized.store(true, std::sync::atomic::Ordering::SeqCst);
                 return;
             }
         };
+        // A cancelled queue entry owns no scratch file and must never
+        // touch a pre-existing destination or emit a late Started event.
+        if stop.load(std::sync::atomic::Ordering::SeqCst) == 2 {
+            running.store(false, std::sync::atomic::Ordering::SeqCst);
+            finalized.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = out
+                .send(Event::TransferCanceled {
+                    session_id,
+                    id: t.id,
+                })
+                .await;
+            return;
+        }
         let session = transfer.session().clone();
 
         // Build the work list of (remote, local, size) and the overall total.
@@ -890,17 +841,14 @@ fn spawn_transfer(
                     (list, total)
                 }
                 Err(e) => {
+                    running.store(false, std::sync::atomic::Ordering::SeqCst);
+                    finalized.store(true, std::sync::atomic::Ordering::SeqCst);
                     // Surface the failure as a started-then-failed transfer row.
                     let _ = out
                         .send(Event::TransferStarted {
                             session_id,
                             id: t.id,
-                            name: t.name.clone(),
-                            direction: t.direction,
                             total: 0,
-                            remote: t.remote.clone(),
-                            local: t.local.clone(),
-                            is_dir: t.is_dir,
                         })
                         .await;
                     let _ = out
@@ -938,12 +886,7 @@ fn spawn_transfer(
             .send(Event::TransferStarted {
                 session_id,
                 id: t.id,
-                name: t.name.clone(),
-                direction: t.direction,
                 total,
-                remote: t.remote.clone(),
-                local: t.local.clone(),
-                is_dir: t.is_dir,
             })
             .await;
 
@@ -988,7 +931,14 @@ fn spawn_transfer(
 
         // Stream every file, accumulating bytes across the whole tree so the
         // one progress bar advances continuously over a folder.
-        let result = transfer_files(&session, t.direction, &files, ptx, stop.clone()).await;
+        let result = transfer_files(
+            transfer.transfer_session(),
+            t.direction,
+            &files,
+            ptx,
+            stop.clone(),
+        )
+        .await;
         // ptx was consumed by transfer_files → throttle forwarder ends.
         let _ = forwarder.await;
 
@@ -1028,7 +978,7 @@ fn spawn_transfer(
             return;
         }
         if mode == 2 {
-            cleanup_part_files(&session, &files, t.direction).await;
+            cleanup_part_files(transfer.session(), &files, t.direction).await;
             let _ = out
                 .send(Event::TransferCanceled {
                     session_id,
@@ -1082,7 +1032,7 @@ async fn cleanup_part_files(
 /// token stops the per-file streaming at a safe point (the ssh method leaves a
 /// resumable `.part`) and prevents starting the next file.
 async fn transfer_files(
-    session: &RusshSession,
+    mut session: openterm_ssh::TransferSession<'_>,
     direction: Direction,
     files: &[(String, std::path::PathBuf, u64)],
     progress: mpsc::Sender<u64>,
@@ -2180,6 +2130,110 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "real SSH worker batch roundtrip"]
+    async fn worker_sftp_batch_roundtrip() {
+        use iced::futures::StreamExt;
+        use std::time::Duration;
+        let mut route = test_route();
+        route.target_options.trust_unknown_host_keys = false;
+        route.target_options.host_key_policy = openterm_ssh::HostKeyPolicy::Strict {
+            known_hosts: std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+                .join(".ssh/known_hosts"),
+        };
+        let mut stream = Box::pin(worker(31));
+        let Some(Event::Ready { sender, .. }) = stream.next().await else {
+            panic!("worker not ready")
+        };
+        sender
+            .send(Command::Connect(ConnectParams {
+                route: route.clone(),
+                cols: 80,
+                rows: 24,
+                term: "xterm-256color".into(),
+                persistence: false,
+            }))
+            .await
+            .unwrap();
+        let control = RusshBackend.connect_with_route(route).await.unwrap();
+        let name = format!(
+            "ot-worker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = format!("/tmp/{name}");
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        control.create_dir(&root).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(45), async {
+            loop {
+                match stream.next().await {
+                    Some(Event::Connected { .. }) => break,
+                    Some(Event::Failed { failure, .. }) => panic!("{failure:?}"),
+                    Some(_) => (),
+                    None => panic!("worker stopped"),
+                }
+            }
+            for direction in [Direction::Upload, Direction::Download] {
+                let start = std::time::Instant::now();
+                let mut batch = Vec::new();
+                for i in 0..8u64 {
+                    let path = dir.join(format!("{direction:?}-{i}"));
+                    if direction == Direction::Upload {
+                        std::fs::write(&path, vec![i as u8; 4096]).unwrap();
+                    }
+                    batch.push(Transfer {
+                        id: if direction == Direction::Upload {
+                            i
+                        } else {
+                            i + 8
+                        },
+                        direction,
+                        remote: format!("{root}/{i}"),
+                        local: path.display().to_string(),
+                        size: 4096,
+                        is_dir: false,
+                    });
+                }
+                sender.send(Command::SftpBatch(batch)).await.unwrap();
+                let mut done = std::collections::HashSet::new();
+                while done.len() < 8 {
+                    match stream.next().await {
+                        Some(Event::TransferFinished { id, result, .. }) => {
+                            assert_eq!(result.unwrap(), 4096);
+                            assert!(done.insert(id));
+                        }
+                        Some(Event::Closed { .. }) | None => panic!("worker closed"),
+                        _ => (),
+                    }
+                }
+                eprintln!("{direction:?}: 8/8 in {:?}", start.elapsed());
+            }
+            for i in 0..8u8 {
+                assert_eq!(
+                    std::fs::read(dir.join(format!("Download-{i}"))).unwrap(),
+                    vec![i; 4096]
+                );
+            }
+            sender.send(Command::Disconnect).await.unwrap();
+            while let Some(event) = stream.next().await {
+                if matches!(event, Event::Closed { .. }) {
+                    break;
+                }
+            }
+        })
+        .await;
+        control
+            .remove_path(&root, RemoteFileKind::Directory)
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        result.unwrap();
+    }
+
     /// End-to-end recursive folder transfer: upload a nested local tree, verify
     /// it appears remotely, download it back into a fresh dir, and check the
     /// bytes round-trip. Exercises the exact walk + aggregate-progress path the
@@ -2225,7 +2279,7 @@ mod tests {
             (last, monotonic)
         });
         let uploaded = transfer_files(
-            &session,
+            openterm_ssh::TransferSession::Direct(&session),
             Direction::Upload,
             &up_files,
             uptx,
@@ -2267,7 +2321,7 @@ mod tests {
             last
         });
         let downloaded = transfer_files(
-            &session,
+            openterm_ssh::TransferSession::Direct(&session),
             Direction::Download,
             &down_files,
             dntx,
@@ -2581,7 +2635,8 @@ mod tests {
                 Some(Event::Ready { sender, .. }) => sender,
                 _ => panic!("expected Ready"),
             };
-            let mut session = Session::new(22, SessionConfig::blank("u".into(), "k".into()), 80, 24);
+            let mut session =
+                Session::new(22, SessionConfig::blank("u".into(), "k".into()), 80, 24);
             let connect = |route| {
                 Command::Connect(ConnectParams {
                     route,
@@ -2625,8 +2680,14 @@ mod tests {
 
             // A rejected password: Failed(Auth), shown as such on the pill.
             let wrong = openterm_ssh::AuthMethod::Password("openterm-wrong-password".into());
-            sender.send(connect(test_route_with_auth(wrong))).await.unwrap();
-            pump(&mut stream, &mut session, |e| matches!(e, Event::Failed { .. })).await;
+            sender
+                .send(connect(test_route_with_auth(wrong)))
+                .await
+                .unwrap();
+            pump(&mut stream, &mut session, |e| {
+                matches!(e, Event::Failed { .. })
+            })
+            .await;
             match &session.phase {
                 Phase::Failed(failure) => assert_eq!(failure.kind, FailureKind::Auth),
                 other => panic!("expected an auth failure, got {other:?}"),
@@ -2885,7 +2946,7 @@ mod tests {
             loop {
                 match stream.next().await {
                     Some(Event::Connected { .. }) => break,
-                    Some(Event::Failed { error, .. }) => panic!("connect failed: {error}"),
+                    Some(Event::Failed { failure, .. }) => panic!("connect failed: {failure:?}"),
                     Some(_) => continue,
                     None => panic!("stream ended"),
                 }
@@ -3016,7 +3077,7 @@ mod tests {
             loop {
                 match stream.next().await {
                     Some(Event::Connected { .. }) => break,
-                    Some(Event::Failed { error, .. }) => panic!("connect failed: {error}"),
+                    Some(Event::Failed { failure, .. }) => panic!("connect failed: {failure:?}"),
                     Some(_) => continue,
                     None => panic!("stream ended"),
                 }

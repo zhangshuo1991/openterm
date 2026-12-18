@@ -1289,6 +1289,7 @@ pub struct Transfer {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferStatus {
+    Queued,
     Active,
     /// Paused at a safe point; the `.part` is preserved. Holds the byte count
     /// reached, so resume can show where it left off.
